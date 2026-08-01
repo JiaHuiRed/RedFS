@@ -1,191 +1,94 @@
-# 🎬 Video Face Swap - 视频换脸完整套件
+# 🎬 Video Face Swap
 
-基于 insightface inswapper_128 模型的高质量视频换脸解决方案，包含核心引擎、OpenClaw Skill 封装和 ComfyUI 工作流。
+基于 insightface inswapper_128 的视频换脸工具，GUI + CLI 双入口，开箱即用。
 
-![Version](https://img.shields.io/badge/version-v1.2.0-blue)
-![Engine](https://img.shields.io/badge/engine-v3.3.0-green)
-![ComfyUI](https://img.shields.io/badge/ComfyUI-v2.1.0-purple)
+原仓库只提供命令行与 ComfyUI 工作流，且默认跑 CPU。本仓库改造了三条：图形界面（Tkinter，零新依赖）、GPU 加速（CUDA/DML/CPU 自动探测）、H.264 高质量编码。换脸效果端到端做了颜色校正与锐化，肤色过渡不再有接缝。
 
-## ✨ 核心特性
+## ✨ 特性
 
-- 🧠 **智能参数自动选择** - 分析参考图和视频，自动推荐最优参数
-- 🎭 **多种换脸模式** - 全换/目标锁定/多人匹配
-- 📸 **参考图预处理** - 自动对齐 + 增强，提升换脸质量
-- 💪 **面部修复增强** - GFPGAN/CodeFormer 可选
-- ⚡ **性能优化** - 跳帧处理、VRAM 自动管理、自适应检测
-- 🎨 **可视化工作流** - ComfyUI 节点式操作
-- 📦 **模型自动下载** - 首次运行自动检测并下载缺失模型
+- 🖥️ **GUI 界面** - `swap.bat` 双击即用，实时日志 + 进度条
+- ⚡ **GPU 加速** - CUDA 优先，自动回退 DML/CPU；Blackwell (RTX 50系) 已实测
+- 🎨 **画质优化** - 直方图匹配调肤色 + 反锐化 + 椭圆羽化融合
+- 🎞️ **H.264 编码** - `--crf` 控制质量，默认 16，体积小画质好
+- 🧠 **三种预设** - 极速 / 均衡 / 高质量，自动联动降采样与增强
+- 📦 **模型自动下载** - 首次运行自动检测缺失模型
 
-## 📦 项目结构
+## 📦 安装
 
-```
-video-face-swap/
-├── README.md               # 本文件
-├── VERSION.md              # 版本对照表
-├── .gitignore              # Git 忽略规则
-├── requirements.txt        # Python 依赖
-├── engine/                 # 核心引擎
-│   ├── video_face_swap.py  # 底层换脸引擎 v3.3.0
-│   ├── gfpgan_light.py     # GFPGAN 轻量封装 v1.0.0
-│   └── model_downloader.py # 模型自动下载模块
-├── skill/                  # OpenClaw Skill 封装
-│   ├── SKILL.md            # Skill 文档 v1.2.0
-│   └── video_face_swap_skill.py  # Skill 实现
-├── comfyui/                # ComfyUI 工作流
-│   ├── workflow_video_face_swap.json  # 主工作流 v2.1.0
-│   ├── workflow_faceid_sdxl.json      # SDXL 人脸 ID 工作流
-│   └── README.md           # ComfyUI 使用说明
-├── scripts/                # 辅助脚本
-│   ├── start_comfyui.sh    # ComfyUI 启动脚本
-│   └── install_models.sh   # 模型手动安装脚本
-├── examples/               # 示例文件
-│   └── example_usage.sh    # 使用示例脚本
-└── docs/                   # 详细文档
-    └── README.md           # 详细使用说明
-```
-
-## 🚀 快速开始
-
-### 方法一：自动安装（推荐）
+需要 **Python 3.11**（换脸依赖 3.10 装不上，见下文注意事项）：
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/WangYunchao2023/video-face-swap.git
-cd video-face-swap
-
-# 2. 安装 Python 依赖
 pip install -r requirements.txt
-
-# 3. 首次运行会自动下载模型（无需手动操作）
-python3 skill/video_face_swap_skill.py -r ref.jpg -v input.mp4 -o output.mp4
+# GPU 额外需要：
+pip install onnxruntime-gpu nvidia-cudnn-cu12
 ```
 
-**模型自动下载说明**：
-- 首次运行时会检测缺失的模型文件并自动下载
-- 下载位置：
-  - `~/.insightface/models/buffalo_l/inswapper_128.onnx` (~180MB)
-  - `~/ComfyUI/models/facerestore_models/GFPGANv1.4.pth` (~340MB)
-- 如果自动下载失败，会提示手动运行安装脚本
+首次运行会自动下载模型：
+- `~/.insightface/models/buffalo_l/`（检测/识别）
+- `~/.insightface/models/inswapper_128.onnx`（换脸核心）
 
-### 方法二：手动安装模型
+## 🚀 使用
+
+**图形界面**（推荐）：
 
 ```bash
-# 安装 Python 依赖
-pip install -r requirements.txt
-
-# 手动下载模型
-bash scripts/install_models.sh
+swap.bat
+# 或 python gui.py
 ```
 
-### 基础使用
+**命令行**：
 
 ```bash
-# 🎯 智能模式（推荐）- 自动选择最优参数
-python3 skill/video_face_swap_skill.py \
-  --reference examples/ref.jpg \
-  --video examples/input.mp4 \
-  --output output.mp4 \
-  --auto
+# 基本换脸（输出到 ./video/）
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4
 
-# 🔒 目标锁定模式 - 仅换指定人脸
-python3 skill/video_face_swap_skill.py \
-  --reference ref.jpg \
-  --video input.mp4 \
-  --target target.jpg \
-  --output output.mp4 \
-  --quality hq
+# 指定输出、区间与编码质量
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4 \
+  -o out.mp4 --start-frame 0 --end-frame 300 --crf 18 --device cuda
 
-# 📸 预处理参考图（推荐用于重复使用）
-python3 engine/video_face_swap.py preprocess \
-  --source ref.jpg \
-  --output optimized_ref/
+# 预处理参考图（改善大角度/模糊源图）
+python engine/video_face_swap.py preprocess --source ref.jpg
 ```
 
-## 📊 智能参数系统
+## ⚙️ 参数
 
-### 自动分析维度
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `--device` | `auto` | `auto` / `cuda` / `cpu` |
+| `--det-size` | `640` | 检测尺寸，视频人脸过小可调大（更慢） |
+| `--crf` | `16` | H.264 质量 0-51，越小越清晰文件越大；`0` 跳过重编码 |
+| `--skip-frames` | `0` | 跳帧提速（极速预设=2） |
+| `--start-frame` / `--end-frame` | `0` / `-1` | 处理区间 |
+| `--target` | - | 目标锁定，只换指定人脸 |
+| `--target-threshold` | `0.2` | 人脸匹配阈值，越低越宽松 |
+| `--enhance` | 关 | GFPGAN 增强（**GPU 模式不可用**，见下） |
 
-| 参考图分析 | 视频分析 |
-|-----------|----------|
-| 人脸尺寸 (最佳 400px) | 分辨率、帧率、时长 |
-| 偏转角度 (<30° 佳) | 场景中人脸数量 |
-| 亮度/对比度 (0.5 最佳) | 场景变化次数 |
-| 清晰度 (拉普拉斯方差) | - |
+输出默认写到项目根 `video/` 目录（自动创建）。
 
-### 自动决策示例
+## ⚠️ 注意事项
+
+- **GPU 模式禁用 GFPGAN 增强**：torch 与 onnxruntime 同进程会因 cuDNN DLL 冲突导致 CUDA 静默降级。要增强请用 CPU 模式，或先跑增强再另跑换脸。
+- **换脸后不像**：先跑 `preprocess` 优化参考图。
+- **处理慢**：`--skip-frames 2` 或调小 `--det-size`。
+
+## 📁 项目结构
 
 ```
-[自动参数] 分析参考图和视频...
-[自动参数] 参考图质量评分：0.72
-[自动参数] 视频：1920x1080 @ 30fps, 180s, 2 人
-[自动参数] → quality=hq (参考图高分 + 1080p)
-[自动参数] → skip_frames=1 (2-5 分钟视频)
-[自动参数] → enhance=true (默认启用)
-[自动参数] → threshold=0.2 (2 人脸场景)
+├── gui.py                     # GUI 入口
+├── menu.py                    # 命令行菜单入口
+├── swap.bat                   # Windows 双击启动（指向 Python 3.11）
+├── engine/
+│   ├── video_face_swap.py     # 核心引擎（CLI）
+│   ├── gfpgan_light.py        # GFPGAN 轻量封装
+│   └── model_downloader.py    # 模型自动下载
+├── examples/                  # 示例素材
+└── docs/                      # 详细文档
 ```
 
-## 🎭 换脸模式对比
+## 📄 版本
 
-| 模式 | 说明 | CLI 参数 | 适用场景 |
-|------|------|----------|----------|
-| **全换模式** | 所有人脸都替换 | 默认 | 单人视频、群像全换 |
-| **目标锁定** | 仅换指定人脸 | `--target` | 群像中换特定人 |
-| **多人匹配** | 多参考图自动匹配 | 多参考图 | 多人分别换脸 |
-
-## 🏷️ 版本信息
-
-当前版本：**v1.2.0** (2026-06-06)
-
-| 组件 | 版本 | 更新内容 |
-|------|------|----------|
-| 核心引擎 | v3.3.0 | 智能参数分析 + ID 保真度修复 |
-| Skill 封装 | v1.2.0 | 自动参数推荐引擎 + `--auto` 参数 |
-| ComfyUI 工作流 | v2.1.0 | 目标锁定支持 + Face Boost 节点 |
-
-详细版本历史请查看 [VERSION.md](VERSION.md)
-
-## 📖 文档指引
-
-- [VERSION.md](VERSION.md) - 版本对照表和升级指南
-- [skill/SKILL.md](skill/SKILL.md) - Skill 详细文档和 API 说明
-- [comfyui/README.md](comfyui/README.md) - ComfyUI 工作流使用说明
-- [docs/README.md](docs/README.md) - 详细使用教程和故障排查
-- [examples/example_usage.sh](examples/example_usage.sh) - 可运行的示例脚本
-
-## 🔧 故障排查
-
-| 问题 | 可能原因 | 解决方案 |
-|------|----------|----------|
-| 未检测到人脸 | 图片太小/角度太极端 | 使用 `--preprocess`；提高参考图质量 |
-| 换脸后不像 | 嵌入质量差 | 确保 v1.2.0+；使用 `--auto` |
-| 处理速度慢 | 视频太长/分辨率高 | `--skip-frames 2`；降低质量档位 |
-| CUDA 错误 | 显存不足 | 重启释放显存；尝试 CPU 模式 |
-| 模型下载失败 | 网络问题 | 手动运行 `bash scripts/install_models.sh` |
-
-## 📝 Git 使用
-
-```bash
-# 查看项目提交历史
-git log --oneline
-
-# 查看特定版本
-git show v1.2.0
-
-# 标签列表
-git tag -l
-```
-
-## 🤝 贡献
-
-欢迎提交 Issue 和 Pull Request！
+详见 [VERSION.md](VERSION.md)
 
 ## 📄 许可证
 
-MIT License
-
----
-
-**维护者**: Cortana-shadow  
-**最后更新**: 2026-06-06  
-**项目位置**: `~/.openclaw/workspaces/video-face-swap/`  
-**GitHub**: https://github.com/WangYunchao2023/video-face-swap
+MIT License（fork 自 [WangYunchao2023/video-face-swap](https://github.com/WangYunchao2023/video-face-swap)）

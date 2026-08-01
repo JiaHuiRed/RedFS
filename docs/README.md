@@ -1,131 +1,86 @@
 # 视频换脸工具 - 详细文档
 
-## 目录结构
-
-```
-video-face-swap/
-├── engine/           # 核心换脸引擎
-│   ├── video_face_swap.py      # 底层引擎 v3.3.0
-│   └── gfpgan_light.py         # GFPGAN 轻量封装
-├── skill/            # OpenClaw Skill 封装
-│   ├── SKILL.md                # Skill 说明文档
-│   └── video_face_swap_skill.py # Skill 实现 v1.2.0
-├── comfyui/          # ComfyUI 工作流
-│   ├── workflow_video_face_swap.json
-│   └── README.md
-├── scripts/          # 辅助脚本
-│   └── start_comfyui.sh
-├── examples/         # 示例文件和脚本
-└── docs/             # 详细文档
-```
-
 ## 快速开始
 
 ### 1. 环境准备
 
-```bash
-# 安装 Python 依赖
-pip install insightface==0.7.3 opencv-python==4.11.0 \
-            onnxruntime-gpu numpy==1.26.4 tqdm
-
-# 下载模型文件
-# inswapper_128.onnx → ~/.insightface/models/buffalo_l/
-# GFPGANv1.4.pth → ~/ComfyUI/models/facerestore_models/
-```
-
-### 2. 基础使用
+需要 **Python 3.11**（3.10 装不上 onnxruntime-gpu 的依赖版本）：
 
 ```bash
-cd ~/.openclaw/workspace-cortana-shadow/video-face-swap
-
-# 智能模式（推荐）
-python3 skill/video_face_swap_skill.py \
-  --reference examples/ref.jpg \
-  --video examples/input.mp4 \
-  --auto
-
-# 查看自动选择的参数
-python3 skill/video_face_swap_skill.py \
-  --reference examples/ref.jpg \
-  --video examples/input.mp4 \
-  --auto --verbose
+pip install -r requirements.txt
+# GPU 加速额外需要：
+pip install onnxruntime-gpu nvidia-cudnn-cu12
 ```
 
-### 3. 高级功能
+模型首次运行自动下载：
+- `~/.insightface/models/buffalo_l/`（人脸检测 + 识别，约 300MB）
+- `~/.insightface/models/inswapper_128.onnx`（换脸模型，528MB）
+- GFPGANv1.4.pth（仅增强用，放 `~/ComfyUI/models/facerestore_models/`）
 
-#### 参考图预处理
+### 2. 图形界面（推荐）
+
+双击 `swap.bat`，或 `python gui.py`。
+
+操作流程：
+1. 选择参考照片（要换成谁的脸）与目标视频
+2. 选设备（cuda / auto / cpu）与质量预设
+3. 点「开始处理」，实时看日志与进度
+4. 完成后点「打开输出目录」
+
+三个预设的区别：
+
+| 预设 | 降采样 | 跳帧 | GFPGAN 增强 |
+|------|--------|------|-------------|
+| 极速 | 720p | 2 | 关 |
+| 均衡 | 1080p | 0 | 开 |
+| 高质量 | 原分辨率 | 0 | 开 |
+
+> GPU 模式下增强自动禁用：torch 与 onnxruntime 同进程会因 cuDNN DLL 冲突导致 CUDA 静默降级 CPU，这是引擎级限制。
+
+### 3. 命令行
+
 ```bash
-python3 engine/video_face_swap.py preprocess \
-  --source ref.jpg \
-  --output optimized_ref/
+# 基本换脸
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4
+
+# 指定输出
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4 -o out.mp4
+
+# 处理区间 + 编码质量
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4 \
+  --start-frame 0 --end-frame 600 --crf 18
+
+# 目标锁定（只换指定人脸）
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4 -t target.jpg
+
+# 跳帧提速
+python engine/video_face_swap.py swap -s ref.jpg -v input.mp4 --skip-frames 2
+
+# 预处理参考图（改善大角度/模糊源图，输出对齐+增强图）
+python engine/video_face_swap.py preprocess --source ref.jpg
 ```
 
-#### 目标锁定换脸
-```bash
-python3 skill/video_face_swap_skill.py \
-  --reference ref.jpg \
-  --video input.mp4 \
-  --target target.jpg \
-  --output output.mp4
-```
+### 4. 命令行菜单
 
-#### 质量档位控制
-```bash
-# 草稿模式（快速预览）
-python3 skill/video_face_swap_skill.py \
-  -r ref.jpg -v input.mp4 --quality draft
+`python menu.py` 提供交互式菜单（预设选择、增强开关、目标锁定），适合不想敲参数的场景。
 
-# 高质量模式
-python3 skill/video_face_swap_skill.py \
-  -r ref.jpg -v input.mp4 --quality hq
-```
+## 画质优化原理
 
-## 智能参数系统
+换脸流程在 inswapper 输出后做了三件事：
 
-### 参考图质量分析
-- **尺寸评分**: 人脸宽度/高度，最佳 400px
-- **角度评分**: 偏转角度，0°最佳，>45°扣分
-- **亮度评分**: 0.5 最佳，过暗/过亮扣分
-- **清晰度评分**: 拉普拉斯方差检测模糊
+1. **颜色校正**：把换脸区域的直方图匹配到原视频对应区域（CDF 插值逐通道映射），肤色与人脸轮廓自然过渡
+2. **锐化**：反锐化掩模（unsharp mask），补偿 inswapper 128x128 上采样损失
+3. **羽化融合**：椭圆 mask + 高斯模糊边缘，alpha 混合回原帧，替换 inswapper 原始的阈值+膨胀融合
 
-### 视频信息分析
-- 分辨率、帧率、时长
-- 场景中最大人脸数
-- 场景变化次数（亮度突变）
+最后整片走 H.264 (`libx264`) 重编码，`--crf` 越小越清晰。默认 16 在 1080p 下约 2.6Mbps，比 mp4v 体积小 27% 且无块状噪点。
 
-### 自动决策逻辑
+## 常见问题
 
-| 条件 | 决策 |
-|------|------|
-| 参考图评分 < 0.4 | → normal 档位 |
-| 视频 ≤ 720p | → normal 档位 |
-| 参考图 ≥ 0.7 + 1080p | → hq 档位 |
-| 视频 > 5 分钟 | → skip_frames=2 |
-| 视频 2-5 分钟 | → skip_frames=1 |
-| 人脸 < 150px | → 禁用增强 |
-| 角度 > 25° 或模糊 | → 启用增强 |
-| ≥3 人脸 | → threshold=0.25 |
-
-## 故障排查
-
-### 未检测到人脸
-- 提高参考图质量
-- 使用 `--preprocess` 自动优化
-- 检查光线和角度
-
-### 换脸后不像
-- 确保使用 v1.2.0+ 版本
-- 使用 `--auto` 智能参数
-- 预处理参考图
-
-### 处理速度慢
-- 使用 `--skip-frames 2` 跳帧
-- 降低质量档位 `--quality draft`
-- 检查 VRAM 使用情况
-
-## 相关文件
-
-- [VERSION.md](../VERSION.md) - 版本对照表
-- [README.md](../README.md) - 项目总览
-- [skill/SKILL.md](../skill/SKILL.md) - Skill 详细文档
-- [comfyui/README.md](../comfyui/README.md) - ComfyUI 使用说明
+| 问题 | 原因 | 解决 |
+|------|------|------|
+| 未检测到人脸 | 图片太小/角度太极端 | 先跑 `preprocess`；换更正的参考图 |
+| 换脸后不像 | 嵌入质量差 | 预处理参考图；调大 `--det-size` |
+| 处理慢 | 视频长/分辨率高 | `--skip-frames 2`；极速预设 |
+| CUDA 报错 | 显存不足/驱动旧 | 重启释放显存；`--device cpu` |
+| GPU 模式增强勾选灰了 | torch 冲突限制 | 用 CPU 模式增强，或先增强后换脸 |
+| 模型下载失败 | 网络问题 | 手动下载放到 `~/.insightface/models/` |
