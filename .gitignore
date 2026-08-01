@@ -1,1 +1,14 @@
 __pycache__/
+*.onnx
+*.pth
+*.npy
+*.mp4
+*.avi
+*.mov
+*.jpg
+*.png
+node_modules/
+.redcode/node_modules/
+.redcode/stats/
+.redcode/package*.json
+.redcode/*.lock
