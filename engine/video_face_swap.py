@@ -594,7 +594,7 @@ class VideoFaceSwapper:
         Returns:
             换脸后的图像
         """
-        result = self.swapper.get(frame, target_face, source_face, paste_back=True)
+        result = self._swap_face_post(frame, target_face, source_face)
         return result
 
     def swap_frame_by_target_embedding(
@@ -627,7 +627,7 @@ class VideoFaceSwapper:
         if best_face is None or best_score < self.target_threshold:
             return frame
 
-        result = self.swapper.get(frame, best_face, source_face, paste_back=True)
+        result = self._swap_face_post(frame, best_face, source_face)
         return result
 
     def swap_frame_all_faces(
@@ -649,7 +649,7 @@ class VideoFaceSwapper:
 
         result = frame.copy()
         for face in faces:
-            result = self.swapper.get(result, face, source_face, paste_back=True)
+            result = self._swap_face_post(result, face, source_face)
 
         return result
 
@@ -679,7 +679,7 @@ class VideoFaceSwapper:
                     best_score = score
                     best_face = face
             if best_face is not None and best_score >= self.target_threshold:
-                return self.swapper.get(frame, best_face, source_faces[0], paste_back=True)
+                return self._swap_face_post(frame, best_face, source_faces[0])
             return frame
 
         matches = []
@@ -707,7 +707,7 @@ class VideoFaceSwapper:
         matches.sort(key=lambda m: (m[0].bbox[2]-m[0].bbox[0])*(m[0].bbox[3]-m[0].bbox[1]), reverse=True)
         result = frame.copy()
         for tgt, src, _ in matches:
-            result = self.swapper.get(result, tgt, src, paste_back=True)
+            result = self._swap_face_post(result, tgt, src)
         return result
 
     # ── 视频处理 ──────────────────────────────────────────────
@@ -743,6 +743,27 @@ class VideoFaceSwapper:
             video_path=video_path, source_face=source_face,
             output_path=output_path, mode="target",
             skip_frames=skip_frames, start_frame=start_frame, end_frame=end_frame)
+
+    def _swap_face_post(self, frame, face, source_face):
+        """换脸 + 颜色校正 + 锐化（替代 inswapper 默认硬贴，肤色过渡更自然）"""
+        bgr_fake, M = self.swapper.get(frame, face, source_face, paste_back=False)
+        from insightface.utils import face_align
+        aimg, _ = face_align.norm_crop2(frame, face.kps, self.swapper.input_size[0])
+        # 1. 直方图匹配：换脸结果颜色向原人脸区域靠拢（消除肤色/光照差异）
+        bgr_fake = _match_hist(bgr_fake, aimg)
+        # 2. 反锐化掩模：补偿 128x128 贴回的模糊
+        bgr_fake = _sharpen(bgr_fake)
+        # 3. 椭圆羽化 mask → warp 回原帧做 alpha 融合
+        h, w = bgr_fake.shape[:2]
+        mask = np.zeros((h, w), np.float32)
+        cv2.ellipse(mask, (w // 2, h // 2), (int(w * 0.48), int(h * 0.56)), 0, 0, 360, 1.0, -1)
+        mask = cv2.GaussianBlur(mask, (31, 31), 0)
+        IM = cv2.invertAffineTransform(M)
+        bgr_fake_w = cv2.warpAffine(bgr_fake, IM, (frame.shape[1], frame.shape[0]))
+        mask_w = cv2.warpAffine(mask, IM, (frame.shape[1], frame.shape[0]))
+        mask_w = mask_w[..., None] if mask_w.ndim == 2 else mask_w
+        out = frame.astype(np.float32) * (1.0 - mask_w) + bgr_fake_w.astype(np.float32) * mask_w
+        return out.astype(np.uint8)
 
     def _process(self, video_path, source_face, output_path, mode="all",
                  skip_frames=0, start_frame=0, end_frame=-1):
@@ -798,7 +819,7 @@ class VideoFaceSwapper:
                 faces_sorted = sorted(faces, key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]), reverse=True)
                 result = frame.copy()
                 for face in faces_sorted:
-                    result = self.swapper.get(result, face, source_face, paste_back=True)
+                    result = self._swap_face_post(result, face, source_face)
                 face_swapped += 1
             elif mode == "target":
                 target_emb = self._target_embedding
@@ -810,7 +831,7 @@ class VideoFaceSwapper:
                         best_score = score
                         best_face = face
                 if best_face is not None and best_score >= self.target_threshold:
-                    result = self.swapper.get(frame, best_face, source_face, paste_back=True)
+                    result = self._swap_face_post(frame, best_face, source_face)
                     face_swapped += 1
                 else:
                     result = frame.copy()
@@ -968,6 +989,26 @@ def _copy_audio_to_output(input_video: str, output_video: str):
         log("[音频] ⚠️ 添加音频失败: %s" % e)
 
 
+
+def _match_hist(src: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """直方图匹配：把 src 的颜色分布对齐到 ref（CDF 插值，逐通道）"""
+    out = src.copy()
+    for c in range(3):
+        s_hist, _ = np.histogram(src[..., c], 256, (0, 256))
+        r_hist, _ = np.histogram(ref[..., c], 256, (0, 256))
+        s_cdf = np.cumsum(s_hist).astype(np.float32) / src.shape[0] / src.shape[1]
+        r_cdf = np.cumsum(r_hist).astype(np.float32) / ref.shape[0] / ref.shape[1]
+        lut = np.interp(s_cdf, r_cdf, np.arange(256)).astype(np.uint8)
+        out[..., c] = lut[src[..., c]]
+    return out
+
+
+def _sharpen(img: np.ndarray, amount: float = 0.4) -> np.ndarray:
+    """反锐化掩模：unsharp mask，补偿贴回脸部的模糊"""
+    blur = cv2.GaussianBlur(img, (0, 0), 3)
+    return cv2.addWeighted(img, 1.0 + amount, blur, -amount, 0)
+
+
 def _reencode_h264(input_video: str, crf: int = 18):
     """把视频重编码为 H.264 高画质（crf 越小越清晰，文件越大）。
     OpenCV 的 mp4v 编码器压缩效率低、容易出块状噪点，
@@ -1015,8 +1056,9 @@ def load_face_from_image(swapper: VideoFaceSwapper, image_path: str, label: str 
 
 # ─── CLI ──────────────────────────────────────────────────────
 
-# 默认输出根目录
-DEFAULT_VIDEOS_DIR = os.path.join(os.path.expanduser("~"), "Videos", "face_swap")
+# 默认输出根目录 → 项目根/video/（不存在会自动创建）
+DEFAULT_VIDEOS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "video")
 
 
 def main():
@@ -1141,10 +1183,8 @@ def main():
         # 自动处理输出路径 → 默认 ~/Videos/face_swap/<日期>/
         if args.output is None:
             base = os.path.splitext(os.path.basename(args.video))[0]
-            date_subdir = time.strftime("%Y-%m-%d")
-            out_dir = os.path.join(DEFAULT_VIDEOS_DIR, date_subdir)
-            os.makedirs(out_dir, exist_ok=True)
-            args.output = os.path.join(out_dir, "%s_face_swapped.mp4" % base)
+            os.makedirs(DEFAULT_VIDEOS_DIR, exist_ok=True)
+            args.output = os.path.join(DEFAULT_VIDEOS_DIR, "%s_face_swapped.mp4" % base)
 
         det_size = (args.det_size, args.det_size) if args.det_size > 0 else (640, 640)
         swapper = VideoFaceSwapper(
