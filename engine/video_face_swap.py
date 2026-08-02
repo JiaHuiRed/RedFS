@@ -105,8 +105,10 @@ class VideoFaceSwapper:
         enable_restoration: bool = False,
         target_threshold: float = 0.2,
         face_restore_model: str = "none",
+        swapper_kind: str = "auto",  # auto=优先 hyperswap 回退 inswapper | hyperswap | inswapper
     ):
         self.device = device
+        self.swapper_kind = swapper_kind
         self.enable_restoration = enable_restoration
         self.target_threshold = target_threshold
         self.face_restore_model = face_restore_model
@@ -224,30 +226,54 @@ class VideoFaceSwapper:
         self._current_det_size = det_size
         log("[加载] FaceAnalysis 就绪 (检测模型=%s, 初始 det_size=%s)" % (det_name, str(det_size)))
 
-        # 查找 inswapper 模型 — 优先使用与检测模型同包路径
+        # 查找换脸模型 — 优先 hyperswap_1a_256（256 输入，质量更好），回退 inswapper_128
+        hyperswap_names = ["hyperswap_1a_256.onnx", "hyperswap_1b_256.onnx", "hyperswap_1c_256.onnx"]
         inswapper_model_name = "inswapper_128.onnx"
-        model_search_paths = [
-            os.path.expanduser("~/.insightface/models/%s/%s" % (det_name_inswapper, inswapper_model_name)),
-            os.path.expanduser("~/.insightface/models/buffalo_l/%s" % inswapper_model_name),
-            os.path.expanduser("~/.insightface/models/%s" % inswapper_model_name),
-            os.path.join(os.path.dirname(__file__), "models", inswapper_model_name),
+        search_dirs = [
+            os.path.expanduser("~/.insightface/models/%s" % det_name_inswapper),
+            os.path.expanduser("~/.insightface/models/buffalo_l"),
+            os.path.expanduser("~/.insightface/models"),
+            os.path.join(os.path.dirname(__file__), "models"),
         ]
-        found = False
-        for p in model_search_paths:
-            if os.path.exists(p):
-                model_path = p
-                found = True
-                break
-        if not found:
-            raise FileNotFoundError(
-                "找不到 inswapper_128.onnx！\n"
-                "请下载后放到 ~/.insightface/models/buffalo_l/inswapper_128.onnx"
-            )
-        log("[加载] 加载 inswapper (%s, %.1f MB, providers=%s)..." %
-            (model_path, os.path.getsize(model_path) / 1024 / 1024, self._inswapper_providers))
+
+        def _find_model(names):
+            for name in names:
+                for d in search_dirs:
+                    p = os.path.join(d, name)
+                    if os.path.exists(p):
+                        return p
+            return None
+
+        kind = self.swapper_kind
+        if kind == "auto":
+            kind = "hyperswap" if _find_model(hyperswap_names) else "inswapper"
+
+        if kind == "hyperswap":
+            model_path = _find_model(hyperswap_names)
+            if model_path is None:
+                raise FileNotFoundError(
+                    "找不到 hyperswap 模型（hyperswap_1a_256.onnx）！\n"
+                    "请下载后放到 ~/.insightface/models/（https://github.com/facefusion/facefusion-assets/releases/tag/models-3.3.0）"
+                )
+        else:
+            model_path = _find_model([inswapper_model_name])
+            if model_path is None:
+                raise FileNotFoundError(
+                    "找不到 inswapper_128.onnx！\n"
+                    "请下载后放到 ~/.insightface/models/buffalo_l/inswapper_128.onnx"
+                )
+            kind = "inswapper"
+
+        log("[加载] 加载换脸模型 (%s, %.1f MB, providers=%s)..." %
+            (os.path.basename(model_path), os.path.getsize(model_path) / 1024 / 1024, self._inswapper_providers))
         sess = onnxruntime.InferenceSession(model_path, providers=self._inswapper_providers, provider_options=self._inswapper_provider_options)
-        self.swapper = INSwapper(model_file=model_path, session=sess)
-        log("[加载] inswapper 就绪 (输入尺寸 %s, 模型包=%s)" % (str(self.swapper.input_size), det_name_inswapper))
+        if kind == "hyperswap":
+            from hyperswap_swapper import HyperswapSwapper
+            self.swapper = HyperswapSwapper(model_path=model_path, session=sess)
+        else:
+            from insightface.model_zoo.inswapper import INSwapper
+            self.swapper = INSwapper(model_file=model_path, session=sess)
+        log("[加载] %s 就绪 (输入尺寸 %s, 模型包=%s)" % (kind, str(self.swapper.input_size), det_name_inswapper))
 
     def _resolve_providers(self) -> List:
         """选择 ONNX Runtime provider（检测/识别模型），CUDA 优先（NVIDIA 显卡），回退 DML/CPU"""
@@ -1131,6 +1157,8 @@ def main():
     sp.add_argument("--end-frame", type=int, default=-1, help="结束帧")
     sp.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
                     help="计算设备 (default: auto)")
+    sp.add_argument("--swapper", default="auto", choices=["auto", "hyperswap", "inswapper"],
+                    help="换脸模型：auto=优先 hyperswap(256输入,质量更好)回退 inswapper (default: auto)")
     sp.add_argument("--det-size", type=int, default=0,
                     help="手动指定检测尺寸 (如 320)，0=自适应 (default: 0)")
     sp.add_argument("--crf", type=int, default=16,
@@ -1192,6 +1220,7 @@ def main():
             det_size=det_size,
             target_threshold=args.target_threshold,
             face_restore_model=args.restore_model if args.enhance else "none",
+            swapper_kind=args.swapper,
         )
 
         # 加载参考图 — v3.3.0: 嵌入优先策略
