@@ -18,6 +18,7 @@ _P = {
     "resize_w": 1080,
     "skip": 0,
     "enhance": True,
+    "sex_filter": False,
 }
 
 _PRESETS = {
@@ -119,13 +120,16 @@ def _quality_badge() -> str:
     e = "增强" if _P["enhance"] else "无增强"
     r = f"{_P['resize_w']}p" if _P["resize_w"] else "原画"
     s = f"跳帧{_P['skip']}" if _P["skip"] else "全帧"
-    return f"{_P['name']} ({r}/{s}/{e})"
+    g = "仅同性" if _P["sex_filter"] else "全性别"
+    return f"{_P['name']} ({r}/{s}/{e}/{g})"
 
 def _swap_cmd(s: str, v: str, o: str | None = None) -> tuple[list[str], str | None]:
     """Build swap command respecting quality preset. Returns (cmd, temp_video)."""
     video, temp = _maybe_resize(v)
     cmd = ["python", ENGINE, "swap", "-s", s, "-v", video,
            "--preprocess", "--device", "cuda"]
+    if _P["sex_filter"]:
+        cmd.append("--sex-filter")
     if _P["skip"]:
         cmd.extend(["--skip-frames", str(_P["skip"])])
     if _P["enhance"]:
@@ -155,15 +159,22 @@ def select_quality():
         r = f"{v['resize_w']}p" if v["resize_w"] else "原画"
         cur = " ← 当前" if _P["mode"] == k else ""
         print(f"    {k}.  {v['name']:<6s}  {r}/{s}/增强{e}  {cur}")
+    g = "开" if _P["sex_filter"] else "关"
+    print(f"    4.  性别过滤（仅换同性）: 当前{g}")
     print(f"\n  极速 = 720p + 跳帧 ➔ 省时省显存")
     print(f"  均衡 = 1080p + 全帧 + 增强 ➔ 画质速度兼顾")
     print(f"  高质量 = 原画 + 全帧 + 增强 ➔ 最慢")
     print(f"\n  （可用 ffmpeg 预降采样输入视频）")
     print()
-    c = input("  请选择 [1-3] (留空不变): ").strip()
+    c = input("  请选择 [1-4] (留空不变): ").strip()
     if c in ("1", "2", "3"):
         _apply(int(c))
         print(f"\n  [ok] 切换至「{_P['name']}」模式")
+        input("  按 Enter 继续...")
+    elif c == "4":
+        _P["sex_filter"] = not _P["sex_filter"]
+        print(f"\n  [ok] 性别过滤已{'开启' if _P['sex_filter'] else '关闭'}："
+              f"{'仅换与参考同性别的目标人脸' if _P['sex_filter'] else '视频中所有人脸都会替换'}")
         input("  按 Enter 继续...")
 
 # ── menus ────────────────────────────────────────────────────────────
@@ -248,6 +259,8 @@ def adv_swap_only():
     video, temp = _maybe_resize(v)
     cmd = ["python", ENGINE, "swap", "-s", s, "-v", video,
            "--preprocess", "--device", "cuda"]
+    if _P["sex_filter"]:
+        cmd.append("--sex-filter")
     if _P["skip"]:
         cmd.extend(["--skip-frames", str(_P["skip"])])
     print("  [开始] 正在换脸（跳过面部增强）...\n")

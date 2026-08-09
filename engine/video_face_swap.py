@@ -106,12 +106,14 @@ class VideoFaceSwapper:
         target_threshold: float = 0.2,
         face_restore_model: str = "none",
         swapper_kind: str = "auto",  # auto=优先 hyperswap 回退 inswapper | hyperswap | inswapper
+        sex_filter: bool = False,  # 仅换与参考同性别的目标人脸
     ):
         self.device = device
         self.swapper_kind = swapper_kind
         self.enable_restoration = enable_restoration
         self.target_threshold = target_threshold
         self.face_restore_model = face_restore_model
+        self.sex_filter = sex_filter
         self._providers = self._resolve_providers()
         self._inswapper_providers, self._inswapper_provider_options = self._resolve_inswapper_providers()
         self._load_models(det_name, det_name_inswapper, det_size)
@@ -603,6 +605,21 @@ class VideoFaceSwapper:
 
     # ── 帧内换脸（统一入口） ──────────────────────────────────
 
+    def _is_same_sex(self, face: object, source_face: object) -> bool:
+        """
+        性别过滤：目标人脸性别与参考人脸一致才允许换。
+
+        insightface 的 Face.sex 由 SCRFD 检测直接输出（0=女, 1=男）；
+        任一方的 sex 缺失（如旧模型/构造的 Face）时不过滤，保持向后兼容。
+        """
+        if not self.sex_filter:
+            return True
+        sex = getattr(face, "sex", None)
+        src_sex = getattr(source_face, "sex", None)
+        if sex is None or src_sex is None:
+            return True
+        return sex == src_sex
+
     def swap_frame(
         self,
         frame: np.ndarray,
@@ -663,11 +680,15 @@ class VideoFaceSwapper:
         faces_in_frame: List[object] = None,
     ) -> np.ndarray:
         """
-        单帧：帧内所有人脸都换成参考脸（不匹配）
+        单帧：帧内所有人脸都换成参考脸（不匹配；开启性别过滤时仅换同性）
         """
         faces = faces_in_frame
         if faces is None:
             faces = self.app.get(frame)
+        if not faces:
+            return frame
+
+        faces = [f for f in faces if self._is_same_sex(f, source_face)]
         if not faces:
             return frame
 
@@ -811,10 +832,13 @@ class VideoFaceSwapper:
         skipped = 0
         no_face = 0
         face_swapped = 0
+        sex_skipped = 0
 
         label = "所有人强换" if mode == "all" else "仅匹配目标"
         log("[处理] 模式=%s | %s | %dx%d | %.2f fps | %d帧" %
             (label, os.path.basename(video_path), width, height, fps, total_frames))
+        if self.sex_filter:
+            log("[过滤] 性别过滤已开启：仅换与参考同性别的目标人脸")
 
         t0 = time.time()
         frame_idx = 0
@@ -842,7 +866,9 @@ class VideoFaceSwapper:
                 continue
 
             if mode == "all":
-                faces_sorted = sorted(faces, key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]), reverse=True)
+                faces_sorted = [f for f in faces if self._is_same_sex(f, source_face)]
+                sex_skipped += len(faces) - len(faces_sorted)
+                faces_sorted.sort(key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]), reverse=True)
                 result = frame.copy()
                 for face in faces_sorted:
                     result = self._swap_face_post(result, face, source_face)
@@ -883,6 +909,8 @@ class VideoFaceSwapper:
 
         log("[完成] %d帧 | %d换脸 | %d无脸 | %d跳过 | %.0fs" %
             (processed, face_swapped, no_face, skipped, elapsed))
+        if sex_skipped:
+            log("[完成] 性别过滤跳过了 %d 个异性人脸" % sex_skipped)
         log("  输出: %s" % output_path)
         return output_path
 
@@ -1149,6 +1177,8 @@ def main():
                     help="面部修复模型 (default: gfpgan)")
     sp.add_argument("--target-threshold", type=float, default=0.2,
                     help="目标匹配阈值 (default: 0.2)")
+    sp.add_argument("--sex-filter", action="store_true",
+                    help="性别过滤：仅换与参考照片同性别的目标人脸（视频中异性保持原样）")
     sp.add_argument("--match-threshold", type=float, default=0.35,
                     help="多人脸匹配阈值 (default: 0.35)")
     sp.add_argument("--skip-frames", type=int, default=0,
@@ -1221,6 +1251,7 @@ def main():
             target_threshold=args.target_threshold,
             face_restore_model=args.restore_model if args.enhance else "none",
             swapper_kind=args.swapper,
+            sex_filter=args.sex_filter,
         )
 
         # 加载参考图 — v3.3.0: 嵌入优先策略

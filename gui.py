@@ -77,6 +77,7 @@ class App:
         self.start_var = tk.StringVar(value="0")
         self.end_var = tk.StringVar(value="-1")
         self.enh_var = tk.BooleanVar(value=False)
+        self.sex_var = tk.BooleanVar(value=False)
 
         ttk.Label(pf, text="计算设备").grid(row=0, column=0, sticky="w", pady=3)
         ttk.Combobox(pf, textvariable=self.dev_var, state="readonly",
@@ -100,6 +101,7 @@ class App:
         ttk.Entry(pf, textvariable=self.start_var, width=8).grid(row=2, column=1, sticky="w", padx=6)
         ttk.Label(pf, text="结束帧(-1=全部)").grid(row=2, column=2, sticky="w")
         ttk.Entry(pf, textvariable=self.end_var, width=8).grid(row=2, column=3, sticky="w", padx=6)
+        ttk.Checkbutton(pf, text="仅换同性", variable=self.sex_var).grid(row=2, column=4, sticky="w", padx=6)
 
         # 按钮区
         bf = ttk.Frame(f)
@@ -255,13 +257,14 @@ class App:
         dev = self.dev_var.get()
         preset = PRESETS.get(self.preset_var.get(), PRESETS["均衡"])
         enh = self.enh_var.get()  # Tk 变量只能在主线程读，worker 线程不能用
+        sex_filter = self.sex_var.get()
 
         threading.Thread(target=self._worker,
                          args=(src, vid, out, dev, preset, enh,
-                               det, crf, skip, start_f, end_f),
+                               det, crf, skip, start_f, end_f, sex_filter),
                          daemon=True).start()
 
-    def _worker(self, src, vid, out, dev, preset, enh, det, crf, skip, start_f, end_f):
+    def _worker(self, src, vid, out, dev, preset, enh, det, crf, skip, start_f, end_f, sex_filter):
         try:
             self.q.put(("line", "命令: %s" % sys.executable))
             # 预降采样（极速/均衡预设，输入超宽时缩到目标宽度）
@@ -271,6 +274,8 @@ class App:
 
             cmd = [sys.executable, ENGINE, "swap", "-s", src, "-v", video,
                    "--preprocess", "--device", dev]
+            if sex_filter:
+                cmd.append("--sex-filter")
             if skip > 0:
                 cmd += ["--skip-frames", str(skip)]
             if preset["enhance"] and enh and dev != "cuda":
