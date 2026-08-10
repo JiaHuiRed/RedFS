@@ -194,13 +194,9 @@ class App:
             self.enh_var.set(p["enhance"])
 
     def _on_device(self, *a):
-        if self.dev_var.get() == "cuda":
-            self.enh_var.set(False)
-            self.enh_cb.state(["disabled"])
-            self.enh_hint.config(text="GPU 模式禁用增强 (torch 冲突)")
-        else:
-            self.enh_cb.state(["!disabled"])
-            self.enh_hint.config(text="")
+        # 2026-08-10: torch/lib cudnn 已统一为 9.24 与 ORT 同版本，GPU 模式增强可用
+        self.enh_cb.state(["!disabled"])
+        self.enh_hint.config(text="")
 
     # ── 日志 ────────────────────────────────────────────────────────
 
@@ -313,7 +309,7 @@ class App:
                 cmd.append("--sex-filter")
             if skip > 0:
                 cmd += ["--skip-frames", str(skip)]
-            if preset["enhance"] and enh and dev != "cuda":
+            if preset["enhance"] and enh:
                 cmd.append("--enhance")
             if det > 0:
                 cmd += ["--det-size", str(det)]
