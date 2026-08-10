@@ -28,8 +28,8 @@ _PROG_RE = re.compile(r"\[进度\] (\d+)/(\d+) \((\d+)%\)")
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("视频换脸工具 v3.4")
-        root.geometry("760x600")
+        root.title("视频换脸工具 v3.5")
+        root.geometry("760x680")
         root.minsize(680, 520)
 
         self.proc = None          # 当前子进程
@@ -103,6 +103,25 @@ class App:
         ttk.Entry(pf, textvariable=self.end_var, width=8).grid(row=2, column=3, sticky="w", padx=6)
         ttk.Checkbutton(pf, text="仅换同性", variable=self.sex_var).grid(row=2, column=4, sticky="w", padx=6)
 
+        # 高清修复区（Real-ESRGAN 超分，独立于换脸流程）
+        uf = ttk.LabelFrame(f, text="高清修复（Real-ESRGAN 超分，2x/4x）", padding=8)
+        uf.pack(fill="x", **pad)
+        self.up_vid_var = tk.StringVar()
+        self.up_out_var = tk.StringVar()
+        self.up_scale_var = tk.StringVar(value="2x")
+        ttk.Label(uf, text="目标视频").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(uf, textvariable=self.up_vid_var).grid(row=0, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(uf, text="浏览...", width=8, command=self._pick_up_vid).grid(row=0, column=2, pady=3)
+        ttk.Label(uf, text="倍率").grid(row=0, column=3, sticky="w", padx=6)
+        ttk.Combobox(uf, textvariable=self.up_scale_var, state="readonly",
+                     values=("2x", "4x"), width=4).grid(row=0, column=4)
+        ttk.Label(uf, text="输出").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(uf, textvariable=self.up_out_var).grid(row=1, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(uf, text="浏览...", width=8, command=self._pick_up_out).grid(row=1, column=2, pady=3)
+        self.upscale_btn = ttk.Button(uf, text="开始高清修复", command=self.start_upscale)
+        self.upscale_btn.grid(row=1, column=3, columnspan=2, sticky="w", padx=6)
+        uf.columnconfigure(1, weight=1)
+
         # 按钮区
         bf = ttk.Frame(f)
         bf.pack(fill="x", **pad)
@@ -155,6 +174,19 @@ class App:
         if p:
             self.out_var.set(p)
 
+    def _pick_up_vid(self):
+        p = filedialog.askopenfilename(title="选择要超分的视频",
+                                       filetypes=[("视频", "*.mp4 *.avi *.mov *.mkv *.webm")])
+        if p:
+            self.up_vid_var.set(p)
+
+    def _pick_up_out(self):
+        p = filedialog.asksaveasfilename(title="高清修复输出（留空自动生成）",
+                                         defaultextension=".mp4",
+                                         filetypes=[("MP4", "*.mp4")])
+        if p:
+            self.up_out_var.set(p)
+
     def _on_preset(self, *a):
         p = PRESETS.get(self.preset_var.get())
         if p:
@@ -201,6 +233,7 @@ class App:
         self.proc = None
         self.cancel_btn.config(state="disabled")
         self.start_btn.config(state="normal")
+        self.upscale_btn.config(state="normal")
         self.prog["value"] = self.prog["maximum"] if code == 0 else self.prog["value"]
         if self.temp_video and os.path.isfile(self.temp_video):
             try:
@@ -222,6 +255,7 @@ class App:
         self.proc = None
         self.cancel_btn.config(state="disabled")
         self.start_btn.config(state="normal")
+        self.upscale_btn.config(state="normal")
         self.status_var.set("失败")
         self.log("错误: %s" % msg)
 
@@ -248,6 +282,7 @@ class App:
             return
 
         self.start_btn.config(state="disabled")
+        self.upscale_btn.config(state="disabled")
         self.cancel_btn.config(state="normal")
         self.open_btn.config(state="disabled")
         self.status_var.set("准备中...")
@@ -307,6 +342,59 @@ class App:
                 os.makedirs(out_dir, exist_ok=True)
                 self.final_output = os.path.join(out_dir, base + "_face_swapped.mp4")
 
+            for line in self.proc.stdout:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                m = _PROG_RE.search(line)
+                if m:
+                    self.q.put(("prog", (int(m.group(1)), int(m.group(2)), int(m.group(3)))))
+                self.q.put(("line", line))
+            code = self.proc.wait()
+            self.q.put(("done", code))
+        except Exception as e:
+            self.q.put(("err", str(e)))
+
+    def start_upscale(self):
+        vid = self.up_vid_var.get().strip().strip('"')
+        if not vid or not os.path.isfile(vid):
+            messagebox.showerror("缺少文件", "请选择要超分的视频")
+            return
+        try:
+            scale = int(self.up_scale_var.get().rstrip("x"))
+        except ValueError:
+            messagebox.showerror("参数错误", "倍率无效")
+            return
+        out = self.up_out_var.get().strip().strip('"')
+        if not out:
+            base = os.path.splitext(os.path.basename(vid))[0]
+            out_dir = os.path.join(BASE, "video")
+            os.makedirs(out_dir, exist_ok=True)
+            out = os.path.join(out_dir, base + "_upscaled.mp4")
+
+        self.start_btn.config(state="disabled")
+        self.upscale_btn.config(state="disabled")
+        self.cancel_btn.config(state="normal")
+        self.open_btn.config(state="disabled")
+        self.status_var.set("准备中...")
+        self.prog["value"] = 0
+        self.final_output = out
+
+        threading.Thread(target=self._upscale_worker,
+                         args=(vid, out, scale), daemon=True).start()
+
+    def _upscale_worker(self, vid, out, scale):
+        try:
+            cmd = [sys.executable, ENGINE, "upscale", "-v", vid, "-o", out,
+                   "--scale", str(scale)]
+            self.q.put(("line", "执行: " + " ".join(cmd)))
+            self.proc = subprocess.Popen(
+                cmd, cwd=BASE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True, errors="replace",
+                bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             for line in self.proc.stdout:
                 line = line.rstrip("\r\n")
                 if not line:

@@ -5,6 +5,11 @@
 
 基于 insightface inswapper_128 + 面部预处理 + GFPGAN 增强的完整视频换脸方案。
 
+v3.4.0 (2026-08-10) 新增 Real-ESRGAN 高清超分：
+  - 新增 upscale 子命令：ffmpeg 抽帧 → realesrgan-ncnn-vulkan 目录批量 → NVENC 合成
+  - 外部工具零 torch 依赖（不碰 ORT CUDA），GPU 模式下可用
+  - 默认 2x，质量优先 x4plus 模型；NVENC 优先回退 libx264
+
 v3.3.0 (2026-06-06) 核心修复：ID 保真度改进
   - P0-1: norm_crop2 输出从 256 提升至 512，保证对齐图有足够像素细节
   - P0-2: GFPGAN 增强后不再用于重新提取嵌入（GFPGAN 改变 ID），嵌入始终来自对齐图
@@ -51,6 +56,9 @@ import os
 import sys
 from pathlib import Path
 import subprocess
+import re
+import tempfile
+import shutil
 
 # 解决 529MB ONNX 模型的 protobuf arena 分配失败（RTX 5080 Blackwell 环境）
 os.environ.setdefault("PROTOBUF_PYTHON_IMPLEMENTATION", "python")
@@ -1043,6 +1051,148 @@ def _copy_audio_to_output(input_video: str, output_video: str):
         log("[音频] ⚠️ 添加音频失败: %s" % e)
 
 
+# ─── 视频高清超分（Real-ESRGAN ncnn-vulkan 外部工具）─────────────
+
+_REALESRGAN_DIRS = [
+    os.environ.get("REDFS_REALESRGAN", ""),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 ".redcode", "temp", "upscale-tools", "realesrgan"),
+]
+_FFMPEG_CANDIDATES = [
+    os.environ.get("REDFS_FFMPEG", ""),
+    r"D:\AI\bin\ffmpeg.exe",   # 本机 full build（带 NVENC 硬件编码）
+]
+
+
+def _find_ffmpeg() -> str:
+    """定位 ffmpeg：环境变量 > 本机 full build（带 NVENC）> imageio_ffmpeg 精简版"""
+    for cand in _FFMPEG_CANDIDATES:
+        if cand and os.path.isfile(cand):
+            return cand
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        return get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def _find_realesrgan() -> str:
+    """定位 realesrgan-ncnn-vulkan：环境变量 > 项目 .redcode/temp 工具目录"""
+    for d in _REALESRGAN_DIRS:
+        exe = os.path.join(d, "realesrgan-ncnn-vulkan.exe")
+        if os.path.isfile(exe):
+            return exe
+    raise FileNotFoundError(
+        "找不到 realesrgan-ncnn-vulkan.exe。下载 "
+        "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
+        "realesrgan-ncnn-vulkan-20220424-windows.zip 解压到项目 "
+        ".redcode/temp/upscale-tools/realesrgan/，或设置环境变量 REDFS_REALESRGAN")
+
+
+def _ffmpeg_has_nvenc(ffmpeg: str) -> bool:
+    r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                       capture_output=True, text=True, errors="replace")
+    return "h264_nvenc" in (r.stdout + r.stderr)
+
+
+def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
+    """Real-ESRGAN 视频超分（默认 2x，质量优先 x4plus 模型）。
+
+    流程：ffmpeg 抽帧(PNG) → realesrgan-ncnn-vulkan 目录批量 →
+         ffmpeg 合成（NVENC 优先，回退 libx264）+ 原音频。
+    进度：realesrgan 输出的百分比转为 [进度] 日志（GUI 进度正则兼容）。
+    注意：realesrgan 目录模式单进程常驻，比逐帧起进程快数倍（模型只加载一次）。
+    """
+    ffmpeg = _find_ffmpeg()
+    realesrgan = _find_realesrgan()
+
+    # 探测视频信息
+    probe = subprocess.run([ffmpeg, "-i", video_path],
+                           capture_output=True, text=True, errors="replace")
+    info = probe.stderr
+    fps = 30.0
+    m = re.search(r"(\d+(?:\.\d+)?) fps", info)
+    if m:
+        fps = float(m.group(1))
+    else:
+        m = re.search(r"(\d+)/(\d+) fps", info)
+        if m:
+            fps = float(m.group(1)) / float(m.group(2))
+    total = 0
+    m = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", info)
+    if m:
+        total = int((int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                     + float(m.group(3))) * fps)
+    w = h = 0
+    m = re.search(r"(\d{3,5})x(\d{3,5})", info)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+
+    tmpdir = tempfile.mkdtemp(prefix="redfs_upscale_")
+    frames_dir = os.path.join(tmpdir, "frames")
+    up_dir = os.path.join(tmpdir, "up")
+    os.makedirs(frames_dir)
+    os.makedirs(up_dir)
+    try:
+        # 1. 抽帧（PNG 快速压缩级别，无损喂给超分模型）
+        log("[超分] 抽帧 %dx%d @%.2ffps (%d 帧)..." % (w, h, fps, total))
+        r = subprocess.run([ffmpeg, "-y", "-i", video_path,
+                            "-c:v", "png", "-compression_level", "1",
+                            os.path.join(frames_dir, "f%05d.png")],
+                           capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("抽帧失败: " + r.stderr.decode("utf-8", "replace")[-300:])
+
+        # 2. 目录批量超分（单进程，模型只加载一次）
+        log("[超分] Real-ESRGAN x4plus %dx 批量处理..." % scale)
+        proc = subprocess.Popen(
+            [realesrgan, "-i", frames_dir, "-o", up_dir,
+             "-n", "realesrgan-x4plus", "-s", str(scale), "-t", "0", "-f", "png"],
+            cwd=os.path.dirname(realesrgan),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        last_pct = -1.0
+        for line in proc.stdout:
+            pm = re.search(r"(\d+\.?\d*)%", line)
+            if pm:
+                pct = float(pm.group(1))
+                if pct == last_pct:   # realesrgan 多阶段会重复输出，去重
+                    continue
+                last_pct = pct
+                cur = int(total * pct / 100)
+                log("[进度] %d/%d (%d%%)" % (cur, total, int(pct)))
+        code = proc.wait()
+        if code != 0:
+            raise RuntimeError("超分失败，退出码 %d" % code)
+
+        # 3. 合成（NVENC 优先，yuv420p 保证播放兼容，原音频保留）
+        log("[超分] 合成视频 + 音频...")
+        nvenc = _ffmpeg_has_nvenc(ffmpeg)
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        venc = (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "18"]
+                if nvenc else
+                ["-c:v", "libx264", "-preset", "medium", "-crf", "18"])
+        r = subprocess.run([ffmpeg, "-y", "-framerate", "%.6f" % fps,
+                            "-i", os.path.join(up_dir, "f%05d.png"),
+                            "-i", video_path,
+                            "-map", "0:v:0", "-map", "1:a:0?",
+                            ] + venc + [
+                            "-pix_fmt", "yuv420p", "-c:a", "aac",
+                            "-movflags", "+faststart", "-shortest",
+                            output_path],
+                           capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("合成失败: " + r.stderr.decode("utf-8", "replace")[-300:])
+
+        log("[超分] 完成: %s" % output_path)
+        return output_path
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 
 def _match_hist(src: np.ndarray, ref: np.ndarray) -> np.ndarray:
     """直方图匹配：把 src 的颜色分布对齐到 ref（CDF 插值，逐通道）"""
@@ -1117,7 +1267,7 @@ DEFAULT_VIDEOS_DIR = os.path.join(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="视频换脸工具 v3.3.0 — Video Face Swap (ID 保真度改进)",
+        description="视频换脸工具 v3.5.0 — Video Face Swap + Real-ESRGAN 高清超分",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 用法示例:
@@ -1145,6 +1295,9 @@ def main():
   %(prog)s swap --source optimized_ref/final_reference.png \\
         --preprocess-dir optimized_ref --video input.mp4 -o raw.mp4
   %(prog)s enhance --video raw.mp4 -o final.mp4 --restore gfpgan
+
+  # 6) Real-ESRGAN 视频高清超分（2x/4x，无需 GPU 依赖）
+  %(prog)s upscale --video low.mp4 -o hd.mp4 --scale 2
         """,
     )
 
@@ -1201,6 +1354,13 @@ def main():
     eh.add_argument("--restore", default="gfpgan",
                     choices=["gfpgan", "codeformer", "none"],
                     help="面部修复模型")
+
+    # ── upscale ───────────────────────────────────────────────
+    us = subparsers.add_parser("upscale", help="Real-ESRGAN 视频超分（默认 2x）")
+    us.add_argument("--video", "-v", required=True, help="输入视频路径")
+    us.add_argument("--output", "-o", required=True, help="输出视频路径")
+    us.add_argument("--scale", type=int, default=2, choices=[2, 4],
+                    help="放大倍数 (default: 2)")
 
     args = parser.parse_args()
     if args.command is None:
@@ -1352,6 +1512,11 @@ def main():
             output_path=args.output,
             restore_model=args.restore,
         )
+        return
+
+    # ─── 执行超分 ──────────────────────────────────────────────
+    if args.command == "upscale":
+        upscale_video(args.video, args.output, scale=args.scale)
         return
 
 

@@ -181,7 +181,7 @@ def select_quality():
 
 def main_menu():
     while True:
-        header("视频换脸工具  v3.3")
+        header("视频换脸工具  v3.5")
         b = _quality_badge()
         print(f"     质量: {b}")
         print()
@@ -227,9 +227,10 @@ def advanced_menu():
         print("     2.  仅换脸（不做增强）")
         print("     3.  仅面部增强（对已有视频修复人脸）")
         print("     4.  修改质量设置")
+        print("     5.  高清超分（Real-ESRGAN 2x/4x）")
         print("     0.  返回主菜单")
         print()
-        c = input("  请输入选项 [0-4]: ").strip()
+        c = input("  请输入选项 [0-5]: ").strip()
         if c == "1":
             adv_swap_enhance()
         elif c == "2":
@@ -238,6 +239,8 @@ def advanced_menu():
             adv_enhance_only()
         elif c == "4":
             select_quality()
+        elif c == "5":
+            adv_upscale()
         elif c == "0":
             return
 
@@ -274,10 +277,24 @@ def adv_enhance_only():
     run(["python", ENGINE, "enhance", "-v", v, "-o", o,
          "--restore", "gfpgan"])
 
+def adv_upscale():
+    header("高清超分（Real-ESRGAN）", "0A")
+    v = prompt("输入视频 (拖入或输入路径)")
+    s = prompt("放大倍数 [2/4] (默认 2)")
+    if s not in ("2", "4"):
+        s = "2"
+    o = prompt("输出视频 (留空自动生成)")
+    if not o:
+        base, ext = os.path.splitext(os.path.basename(v))
+        o = os.path.join(BASE, "video", f"{base}_upscaled{ext or '.mp4'}")
+        os.makedirs(os.path.dirname(o), exist_ok=True)
+    print(f"\n  [开始] Real-ESRGAN {s}x 高清超分...\n")
+    run(["python", ENGINE, "upscale", "-v", v, "-o", o, "--scale", s])
+
 # ── init check ───────────────────────────────────────────────────────
 
 def check_env():
-    header("视频换脸工具  v3.3")
+    header("视频换脸工具  v3.5")
     print("  [1/3] 检查 Python 环境...")
     r = subprocess.run(["python", "--version"],
                        capture_output=True, text=True)
