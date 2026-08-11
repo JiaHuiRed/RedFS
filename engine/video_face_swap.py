@@ -1158,15 +1158,20 @@ def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
             text=True, errors="replace", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         last_pct = -1.0
+        stage = 0
         for line in proc.stdout:
             pm = re.search(r"(\d+\.?\d*)%", line)
             if pm:
                 pct = float(pm.group(1))
-                if pct == last_pct:   # realesrgan 多阶段会重复输出，去重
+                if pct == last_pct:   # 多阶段会重复输出，去重
                     continue
+                if pct < last_pct - 1.0:   # 百分比回落 = 阶段切换（load/proc/save）
+                    stage += 1
                 last_pct = pct
-                cur = int(total * pct / 100)
-                log("[进度] %d/%d (%d%%)" % (cur, total, int(pct)))
+                # 三阶段进度合并为连续递增总进度，避免 0-100 循环误导
+                overall = int((stage + pct / 100.0) / 3.0 * 100.0)
+                cur = int(total * overall / 100)
+                log("[进度] %d/%d (%d%%)" % (cur, total, overall))
         code = proc.wait()
         if code != 0:
             raise RuntimeError("超分失败，退出码 %d" % code)
