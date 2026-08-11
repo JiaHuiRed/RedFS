@@ -5,10 +5,11 @@
 
 基于 insightface inswapper_128 + 面部预处理 + GFPGAN 增强的完整视频换脸方案。
 
-v3.4.0 (2026-08-10) 新增 Real-ESRGAN 高清超分：
-  - 新增 upscale 子命令：ffmpeg 抽帧 → realesrgan-ncnn-vulkan 目录批量 → NVENC 合成
+v3.4.0 (2026-08-10) 新增 waifu2x 高清超分：
+  - 新增 upscale 子命令：ffmpeg 抽帧 → waifu2x-ncnn-vulkan 目录批量 → NVENC 合成
   - 外部工具零 torch 依赖（不碰 ORT CUDA），GPU 模式下可用
-  - 默认 2x，质量优先 x4plus 模型；NVENC 优先回退 libx264
+  - 默认 2x；2026-08-11 起引擎为 waifu2x upconv_7_photo（realesrgan x4plus
+    在 RTX 5080 Blackwell 上实测输出 tile 花屏）
 
 v3.3.0 (2026-06-06) 核心修复：ID 保真度改进
   - P0-1: norm_crop2 输出从 256 提升至 512，保证对齐图有足够像素细节
@@ -58,6 +59,7 @@ from pathlib import Path
 import subprocess
 import re
 import shutil
+import threading
 
 # 解决 529MB ONNX 模型的 protobuf arena 分配失败（RTX 5080 Blackwell 环境）
 os.environ.setdefault("PROTOBUF_PYTHON_IMPLEMENTATION", "python")
@@ -1050,12 +1052,12 @@ def _copy_audio_to_output(input_video: str, output_video: str):
         log("[音频] ⚠️ 添加音频失败: %s" % e)
 
 
-# ─── 视频高清超分（Real-ESRGAN ncnn-vulkan 外部工具）─────────────
+# ─── 视频高清超分（waifu2x ncnn-vulkan 外部工具）─────────────
 
-_REALESRGAN_DIRS = [
-    os.environ.get("REDFS_REALESRGAN", ""),
+_WAIFU2X_DIRS = [
+    os.environ.get("REDFS_WAIFU2X", ""),
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                 ".redcode", "temp", "upscale-tools", "realesrgan"),
+                 ".redcode", "temp", "upscale-tools", "waifu2x"),
 ]
 _FFMPEG_CANDIDATES = [
     os.environ.get("REDFS_FFMPEG", ""),
@@ -1075,17 +1077,36 @@ def _find_ffmpeg() -> str:
         return "ffmpeg"
 
 
-def _find_realesrgan() -> str:
-    """定位 realesrgan-ncnn-vulkan：环境变量 > 项目 .redcode/temp 工具目录"""
-    for d in _REALESRGAN_DIRS:
-        exe = os.path.join(d, "realesrgan-ncnn-vulkan.exe")
+def _find_waifu2x() -> Tuple[str, str]:
+    """定位 waifu2x-ncnn-vulkan：环境变量 > 项目 .redcode/temp 工具目录。
+    返回 (exe 路径, photo 模型目录)。
+    注：RTX 5080 (sm_120) 上 realesrgan x4plus 输出 tile 花屏
+    （ncnn-vulkan 2022 版对该架构兼容问题），waifu2x upconv_7_photo 实测干净。"""
+    for d in _WAIFU2X_DIRS:
+        if not d:
+            continue
+        if d.lower().endswith(".exe"):
+            exe = d
+        else:
+            exe = os.path.join(d, "waifu2x-ncnn-vulkan.exe")
+            # 工具包解压后 exe 在带版本号的子目录里
+            if not os.path.isfile(exe):
+                subs = [s for s in os.listdir(d)
+                        if os.path.isdir(os.path.join(d, s)) and "waifu2x" in s.lower()]
+                for s in subs:
+                    cand = os.path.join(d, s, "waifu2x-ncnn-vulkan.exe")
+                    if os.path.isfile(cand):
+                        exe = cand
+                        break
         if os.path.isfile(exe):
-            return exe
+            models = os.path.join(os.path.dirname(exe), "models-upconv_7_photo")
+            if os.path.isdir(models):
+                return exe, models
     raise FileNotFoundError(
-        "找不到 realesrgan-ncnn-vulkan.exe。下载 "
-        "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
-        "realesrgan-ncnn-vulkan-20220424-windows.zip 解压到项目 "
-        ".redcode/temp/upscale-tools/realesrgan/，或设置环境变量 REDFS_REALESRGAN")
+        "找不到 waifu2x-ncnn-vulkan 工具。下载 "
+        "https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20220728/"
+        "waifu2x-ncnn-vulkan-20220728-windows.zip 解压到项目 "
+        ".redcode/temp/upscale-tools/waifu2x/，或设置环境变量 REDFS_WAIFU2X")
 
 
 def _ffmpeg_has_nvenc(ffmpeg: str) -> bool:
@@ -1095,15 +1116,16 @@ def _ffmpeg_has_nvenc(ffmpeg: str) -> bool:
 
 
 def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
-    """Real-ESRGAN 视频超分（默认 2x，质量优先 x4plus 模型）。
+    """waifu2x 视频超分（默认 2x）。
 
-    流程：ffmpeg 抽帧(PNG) → realesrgan-ncnn-vulkan 目录批量 →
+    流程：ffmpeg 抽帧(PNG) → waifu2x-ncnn-vulkan 目录批量 →
          ffmpeg 合成（NVENC 优先，回退 libx264）+ 原音频。
-    进度：realesrgan 输出的百分比转为 [进度] 日志（GUI 进度正则兼容）。
-    注意：realesrgan 目录模式单进程常驻，比逐帧起进程快数倍（模型只加载一次）。
+    进度：waifu2x 目录模式无进度输出，用轮询线程数 up 目录帧数报告 [进度]。
+    注：RTX 5080 Blackwell 上 realesrgan x4plus 输出 tile 花屏（2026-08-11 实测），
+        故默认引擎为 waifu2x upconv_7_photo（原生 2x，输出干净）。
     """
     ffmpeg = _find_ffmpeg()
-    realesrgan = _find_realesrgan()
+    w2x_exe, w2x_models = _find_waifu2x()
 
     # 探测视频信息
     probe = subprocess.run([ffmpeg, "-i", video_path],
@@ -1149,41 +1171,36 @@ def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
             raise RuntimeError("抽帧失败: " + r.stderr.decode("utf-8", "replace")[-300:])
 
         # 2. 目录批量超分（单进程，模型只加载一次）
-        log("[超分] Real-ESRGAN x4plus %dx 批量处理..." % scale)
-        proc = subprocess.Popen(
-            [realesrgan, "-i", frames_dir, "-o", up_dir,
-             "-n", "realesrgan-x4plus", "-s", str(scale), "-t", "0", "-f", "png"],
-            cwd=os.path.dirname(realesrgan),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        last_pct = -1.0
-        stage = 0
-        prog_t0 = None
-        for line in proc.stdout:
-            pm = re.search(r"(\d+\.?\d*)%", line)
-            if pm:
-                pct = float(pm.group(1))
-                if pct == last_pct:   # 多阶段会重复输出，去重
-                    continue
-                if pct < last_pct - 1.0:   # 百分比回落 = 阶段切换（load/proc/save）
-                    stage += 1
-                last_pct = pct
-                # 三阶段进度合并为连续递增总进度，避免 0-100 循环误导
-                overall = int((stage + pct / 100.0) / 3.0 * 100.0)
-                cur = int(total * overall / 100)
-                # ETA 估算：按已跑进度速率外推剩余时间
-                now = time.time()
-                if prog_t0 is None:
-                    prog_t0 = now
+        total_frames = len([f for f in os.listdir(frames_dir) if f.endswith(".png")])
+        log("[超分] waifu2x upconv_7_photo %dx 批量处理 %d 帧..." % (scale, total_frames))
+        stop_evt = threading.Event()
+
+        def _poll():
+            prog_t0 = time.time()
+            while not stop_evt.is_set():
+                done = len([f for f in os.listdir(up_dir) if f.endswith(".png")])
+                pct = int(done * 100.0 / total_frames) if total_frames else 0
                 eta = ""
-                if overall > 0:
-                    remain = (now - prog_t0) / overall * (100 - overall)
+                if done > 0:
+                    remain = (time.time() - prog_t0) / done * (total_frames - done)
                     eta = "，剩余约 %d 分钟" % (remain / 60) if remain >= 90 else "，剩余约 %d 秒" % remain
-                log("[进度] %d/%d (%d%%)%s" % (cur, total, overall, eta))
-        code = proc.wait()
-        if code != 0:
-            raise RuntimeError("超分失败，退出码 %d" % code)
+                log("[进度] %d/%d (%d%%)%s" % (done, total_frames, pct, eta))
+                stop_evt.wait(3.0)
+
+        poll_t = threading.Thread(target=_poll, daemon=True)
+        poll_t.start()
+        try:
+            r = subprocess.run(
+                [w2x_exe, "-i", frames_dir, "-o", up_dir,
+                 "-n", "0", "-s", str(scale), "-m", w2x_models, "-f", "png"],
+                capture_output=True, text=True, errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        finally:
+            stop_evt.set()
+            poll_t.join(timeout=1.0)
+        if r.returncode != 0:
+            raise RuntimeError("超分失败: " + r.stderr[-300:])
+        log("[进度] %d/%d (100%%)" % (total_frames, total_frames))
 
         # 3. 合成（NVENC 优先，yuv420p 保证播放兼容，原音频保留）
         log("[超分] 合成视频 + 音频...")
@@ -1312,7 +1329,7 @@ def main():
         --preprocess-dir optimized_ref --video input.mp4 -o raw.mp4
   %(prog)s enhance --video raw.mp4 -o final.mp4 --restore gfpgan
 
-  # 6) Real-ESRGAN 视频高清超分（2x/4x，无需 GPU 依赖）
+  # 6) waifu2x 视频高清超分（2x/4x，无需 GPU 依赖）
   %(prog)s upscale --video low.mp4 -o hd.mp4 --scale 2
         """,
     )
