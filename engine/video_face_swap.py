@@ -57,7 +57,6 @@ import sys
 from pathlib import Path
 import subprocess
 import re
-import tempfile
 import shutil
 
 # 解决 529MB ONNX 模型的 protobuf arena 分配失败（RTX 5080 Blackwell 环境）
@@ -1128,7 +1127,13 @@ def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
     if m:
         w, h = int(m.group(1)), int(m.group(2))
 
-    tmpdir = tempfile.mkdtemp(prefix="redfs_upscale_")
+    # 临时目录放输出视频旁边（D 盘），避免 C 盘 Temp 残留；
+    # 上次被杀进程留下的旧临时目录一并清掉
+    out_dir = os.path.dirname(output_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    tmpdir = os.path.join(out_dir, ".upscale_tmp")
+    if os.path.isdir(tmpdir):
+        shutil.rmtree(tmpdir, ignore_errors=True)
     frames_dir = os.path.join(tmpdir, "frames")
     up_dir = os.path.join(tmpdir, "up")
     os.makedirs(frames_dir)
@@ -1169,9 +1174,6 @@ def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
         # 3. 合成（NVENC 优先，yuv420p 保证播放兼容，原音频保留）
         log("[超分] 合成视频 + 音频...")
         nvenc = _ffmpeg_has_nvenc(ffmpeg)
-        out_dir = os.path.dirname(output_path)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
         venc = (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "18"]
                 if nvenc else
                 ["-c:v", "libx264", "-preset", "medium", "-crf", "18"])
