@@ -1159,6 +1159,7 @@ def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         last_pct = -1.0
         stage = 0
+        prog_t0 = None
         for line in proc.stdout:
             pm = re.search(r"(\d+\.?\d*)%", line)
             if pm:
@@ -1171,7 +1172,15 @@ def upscale_video(video_path: str, output_path: str, scale: int = 2) -> str:
                 # 三阶段进度合并为连续递增总进度，避免 0-100 循环误导
                 overall = int((stage + pct / 100.0) / 3.0 * 100.0)
                 cur = int(total * overall / 100)
-                log("[进度] %d/%d (%d%%)" % (cur, total, overall))
+                # ETA 估算：按已跑进度速率外推剩余时间
+                now = time.time()
+                if prog_t0 is None:
+                    prog_t0 = now
+                eta = ""
+                if overall > 0:
+                    remain = (now - prog_t0) / overall * (100 - overall)
+                    eta = "，剩余约 %d 分钟" % (remain / 60) if remain >= 90 else "，剩余约 %d 秒" % remain
+                log("[进度] %d/%d (%d%%)%s" % (cur, total, overall, eta))
         code = proc.wait()
         if code != 0:
             raise RuntimeError("超分失败，退出码 %d" % code)
